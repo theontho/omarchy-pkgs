@@ -1,10 +1,10 @@
 # Maintainer: The Omarchy Authors
 pkgname=amp-cli
-pkgver=0.0.1798905647
+pkgver=0.0.1798920033
 pkgrel=1
 # Amp versions are 0.0.<build time>-g<commit>. pkgver keeps the build time,
 # which orders releases; the commit only names the download.
-_hash=g97004f
+_hash=g2ecef3
 pkgdesc="Amp, the frontier coding agent, in your terminal"
 arch=('x86_64' 'aarch64')
 url="https://ampcode.com"
@@ -18,8 +18,8 @@ source=('TERMS')
 source_x86_64=("amp-${pkgver}-x86_64::${_dl}/amp-linux-x64")
 source_aarch64=("amp-${pkgver}-aarch64::${_dl}/amp-linux-arm64")
 sha256sums=('a5bae9130f30271361735d96f731733f3fe0a5a666df72f1456e4ab823c4de66')
-sha256sums_x86_64=('feddc925dc5a34d855d2e3567cc088d076df74e3231754a31c652ab383c5c149')
-sha256sums_aarch64=('9e568c4191bec31e3134ed705f64e4a74589ac086d58f6d85647b49d8197b3bb')
+sha256sums_x86_64=('e5bc4becc11cfb19ef4f76d5e5c9594fc097c6d52349a18c26b23987206cdc50')
+sha256sums_aarch64=('b36fef04bfc2fbf8963e61acddf8b7c1f647d180a37460f9c34e69451403f5a3')
 
 package() {
   install -Dm755 "${srcdir}/amp-${pkgver}-${CARCH}" "${pkgdir}/usr/lib/amp-cli/amp"
