@@ -9,7 +9,7 @@
 pkgbase=linux-omarchy-aarch64
 _kernel=linux-omarchy
 pkgver=7.3.8
-pkgrel=51
+pkgrel=52
 pkgdesc='Omarchy Linux for aarch64 (BORE CPU scheduler, ADIOS I/O scheduler)'
 url='https://omarchy.org'
 arch=(
@@ -865,6 +865,7 @@ source=(
   3160-phy-core-Add-blocking-notifier-for-PHY-state-changes.patch
   3161-phy-qcom-qmp-combo-Leave-the-USB-PCS-alone-in-DP-only-mode.patch
   3162-usb-dwc3-qcom-Use-UTMI-clock-when-USB3-PHY-PIPE-clock-is-unavailable.patch
+  3163-power-supply-qcom_battmgr-report-discharging-when-power-is-negative.patch
   3167-usb-typec-ucsi-recover-stalled-Zenbook-A14-boot-DP.patch
   3169-drm-msm-dpu-do-not-arm-watchdog-for-completed-frames.patch
 )
@@ -1742,6 +1743,7 @@ sha256sums=('92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec'
   '115be78532595fb593aa05e5df3ac69406ae52584b354839dc958c96f4cfb143'
   '88046f7eae7c6817edd9556d84d0981dc124400aa0a0eac22dffd3d1aa6215f0'
   'c75dc0ad1c8c37357ca38d2fa778a8d2d0f1831a1dd78a31fe756254c806bc0d'
+  'b5fc389715d991d65111cff791c8bcc6a5bd4ce5ecd75589330dbc8a305d2a7a'
   'b1dbf21a52ad29bc2ef6a5595198b9b5abad28611a70349dfcd419335b1b74bb'
             '67c5dea8223a1b2922b553cf391401d129c703320a5dbadd0ad2e26716ff9f4c')
 sha256sums_aarch64=(
@@ -2616,6 +2618,7 @@ b2sums=('5873e9fbacb6f5e5e8fbea280bd0372bc3b4dfd532716ec64910fda23191e7890e9b63e
   '6a1acb8765394779f0d44069d735d643b52d3ddb6aebdfbe5e8e9982e9f1b1e702b229d8c5970d23bf85379fc5e2eecb5a27ac89e6f9c8a1e6224f4e520444ea'
   'e666ee33bb28e055f214523c609474072ca8b2fb7a29d2b054c531f865d53bf12e4a6fcc4c845bf4aed3f38e9e7031d10b5eda7adaf46a54a201c3cb3849027f'
   '847063d641223d9c5d5aa92a62bf588f935e8bafce2fd2fe33931a186f5cd7a587b6f462c7985ce366e54978061b225fa9ca65207b201c320318cb95552496b6'
+  'e731283f5b1d0ab1d5674676d081f5c7660c5d31094dd1c4e51750c79cc60bd23df157de5f2380766bc2bdb46388d360b20fe12f7e152321608ab155b8a86cc5'
   'fdbe208676c985a9095642591d922312e6f3a82d714f9381bb5a8d925e2027cf548589d14f08e3ae9cbf22dd76587d51d330a0242ae71769e7887d613022e771'
         '5d3136d2fda1a6869a878f77b2e6389676afc77bd49e54e3e0f9d212220548ecf187975212c64667aedba545b8d1edd555ccc948b5e3938a560e007724262b2d')
 b2sums_aarch64=(
