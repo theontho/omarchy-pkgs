@@ -1,0 +1,387 @@
+From: Mac <22130+theontho@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 00:16:43 -0800
+Subject: [PATCH 2/2] ASoC: qcom: q6apm: retry SPF readiness queries
+
+On the ASUS Zenbook A14 UX3407NA, GLINK accepted GET_SPF_STATE about
+0.5 ms after audio PD up but no response arrived. APM spent five
+seconds waiting, delaying PRM and both SoundWire amplifiers. On three
+more boots a separate query saw state 1 within 260 ms of PD up, still
+inside the callback. One original query got a basic error (0x13),
+which APM ignored. All five original queries timed out.
+
+Prefer asynchronous APM and PRM probes so the notifier can progress.
+Query immediately and retry silence, zero state, nonzero DSP status
+and transient send failures at 100 ms intervals within a five-second
+window per check. Require a dedicated nonzero state. Track the active
+call's token range [spf_first_token..spf_last_token] (handling wrap
+across UINT_MAX -> 1) under spf_lock so valid READY replies slower
+than 100 ms are accepted while the call is active, stale errors from
+earlier attempts do not poison a newer in-flight attempt, and late
+replies from previous calls or after exit are ignored. Keep graph
+command results separate and pair driver_data publication with
+smp_store_release()/smp_load_acquire() for pre-probe GPR callbacks.
+
+Keep APM's best-effort check and PRM's fresh check. Publish APM only
+after successful probe and serialize global users with removal. Defer
+PRM if APM is absent, the check times out or the DSP keeps returning
+errors. Warn on timeout or DSP error and propagate other failures.
+A silent DSP can still delay teardown through both probe windows.
+---
+ sound/soc/qcom/qdsp6/q6apm.c | 175 +++++++++++++++++++++++++++++++++++++------
+ sound/soc/qcom/qdsp6/q6apm.h |  10 ++-
+ sound/soc/qcom/qdsp6/q6prm.c |  14 +++-
+ 3 files changed, 170 insertions(+), 29 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6apm.c b/sound/soc/qcom/qdsp6/q6apm.c
+index 080390c..9381c8b 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -27,7 +27,9 @@ struct apm_graph_mgmt_cmd {
+ 
+ #define APM_GRAPH_MGMT_PSIZE(p, n) ALIGN(struct_size(p, sub_graph_id_list, n), 8)
+ 
++static DEFINE_MUTEX(g_apm_lock);
+ static struct q6apm *g_apm;
++static atomic_t spf_token = ATOMIC_INIT(0);
+ 
+ int q6apm_send_cmd_sync(struct q6apm *apm, const struct gpr_pkt *pkt,
+ 			uint32_t rsp_opcode)
+@@ -140,26 +142,135 @@ static void q6apm_put_audioreach_graph(struct kref *ref)
+ }
+ 
+ 
++static bool q6apm_spf_token_in_window(const struct q6apm *apm, u32 token)
++{
++	if (!token || !apm->spf_first_token)
++		return false;
++
++	if (apm->spf_first_token <= apm->spf_last_token)
++		return token >= apm->spf_first_token && token <= apm->spf_last_token;
++
++	/* Wrapped across UINT_MAX -> 1 (0 is never allocated). */
++	return token >= apm->spf_first_token || token <= apm->spf_last_token;
++}
++
++static void q6apm_spf_reply(struct q6apm *apm, u32 token, int result)
++{
++	guard(spinlock)(&apm->spf_lock);
++	if (!apm->spf_active || !q6apm_spf_token_in_window(apm, token))
++		return;
++
++	if (!result) {
++		/*
++		 * Any READY reply for an attempt issued by this call proves the
++		 * DSP is ready now, even if it arrived after a retry was sent.
++		 */
++		apm->spf_active = false;
++		WRITE_ONCE(apm->spf_result, 0);
++		wake_up(&apm->wait);
++		return;
++	}
++
++	/* Ignore stale errors from earlier attempts once a retry is in flight. */
++	if (token != apm->spf_last_token)
++		return;
++
++	WRITE_ONCE(apm->spf_result, result);
++}
++
+ static int q6apm_get_apm_state(struct q6apm *apm)
+ {
+-	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(0,
+-								APM_CMD_GET_SPF_STATE, 0);
++	struct gpr_pkt *pkt __free(kfree) = NULL;
++	unsigned long start, deadline;
++	unsigned int attempts = 0;
++	int ret = -ETIMEDOUT;
++	long remaining;
++
++	pkt = audioreach_alloc_apm_cmd_pkt(0, APM_CMD_GET_SPF_STATE, 0);
+ 	if (IS_ERR(pkt))
+ 		return PTR_ERR(pkt);
+ 
+-	q6apm_send_cmd_sync(apm, pkt, APM_CMD_RSP_GET_SPF_STATE);
++	guard(mutex)(&apm->lock);
++	scoped_guard(spinlock, &apm->spf_lock) {
++		apm->spf_active = true;
++		apm->spf_first_token = 0;
++		apm->spf_last_token = 0;
++		WRITE_ONCE(apm->spf_result, -EAGAIN);
++	}
+ 
+-	return apm->state;
++	start = jiffies;
++	deadline = start + 5 * HZ;
++	while ((remaining = deadline - jiffies) > 0) {
++		bool ready = false;
++		bool fatal;
++		int sent;
++		u32 tok = 0;
++
++		scoped_guard(spinlock, &apm->spf_lock) {
++			if (!apm->spf_active) {
++				ret = 0;
++				ready = true;
++			} else {
++				do {
++					tok = atomic_inc_return(&spf_token);
++				} while (!tok);
++				if (!apm->spf_first_token)
++					apm->spf_first_token = tok;
++				apm->spf_last_token = tok;
++				WRITE_ONCE(apm->spf_result, -EAGAIN);
++			}
++		}
++		if (ready)
++			break;
++
++		attempts++;
++		pkt->hdr.token = tok;
++
++		sent = gpr_send_pkt(apm->gdev, pkt);
++		fatal = sent < 0 && sent != -EAGAIN && sent != -EBUSY;
++		if (!fatal) {
++			/* Pace negative replies as well as lost requests. */
++			wait_event_timeout(apm->wait, !READ_ONCE(apm->spf_result),
++					   min_t(long, remaining, msecs_to_jiffies(100)));
++		}
++
++		scoped_guard(spinlock, &apm->spf_lock) {
++			if (!apm->spf_active) {
++				ret = 0;
++				ready = true;
++			} else if (fatal) {
++				ret = sent;
++			} else if (apm->spf_result != -EAGAIN) {
++				ret = apm->spf_result;
++			}
++		}
++		if (ready || fatal)
++			break;
++	}
++
++	scoped_guard(spinlock, &apm->spf_lock) {
++		if (!apm->spf_active)
++			ret = 0;
++		apm->spf_active = false;
++		apm->spf_first_token = 0;
++		apm->spf_last_token = 0;
++	}
++
++	if (attempts > 1)
++		dev_info(apm->dev, "SPF readiness: %u attempts in %u ms, result %d\n",
++			 attempts, jiffies_to_msecs(jiffies - start), ret);
++	return ret;
+ }
+ 
+-bool q6apm_is_adsp_ready(void)
++int q6apm_wait_for_adsp(void)
+ {
+-	if (g_apm)
+-		return q6apm_get_apm_state(g_apm);
++	guard(mutex)(&g_apm_lock);
++	if (!g_apm)
++		return -EPROBE_DEFER;
+ 
+-	return false;
++	return q6apm_get_apm_state(g_apm);
+ }
+-EXPORT_SYMBOL_GPL(q6apm_is_adsp_ready);
++EXPORT_SYMBOL_GPL(q6apm_wait_for_adsp);
+ 
+ static struct audioreach_module *__q6apm_find_module_by_mid(struct q6apm *apm,
+ 						    struct audioreach_graph_info *info,
+@@ -846,9 +957,12 @@ EXPORT_SYMBOL_GPL(q6apm_graph_stop);
+ void q6apm_stop_graphs(void)
+ {
+ 	struct audioreach_graph *ar_graph;
+-	struct q6apm *apm = g_apm;
++	struct q6apm *apm;
+ 	int ret, id = 0;
+ 
++	guard(mutex)(&g_apm_lock);
++	apm = g_apm;
++
+ 	if (!apm)
+ 		return;
+ 
+@@ -927,6 +1041,7 @@ static int apm_probe(gpr_device_t *gdev)
+ 		return -ENOMEM;
+ 
+ 	mutex_init(&apm->lock);
++	spin_lock_init(&apm->spf_lock);
+ 	apm->dev = dev;
+ 	apm->gdev = gdev;
+ 	init_waitqueue_head(&apm->wait);
+@@ -939,10 +1054,11 @@ static int apm_probe(gpr_device_t *gdev)
+ 
+ 	idr_init(&apm->modules_idr);
+ 
+-	dev_set_drvdata(dev, apm);
+-	g_apm = apm;
+-
+-	q6apm_get_apm_state(apm);
++	/* Pair with smp_load_acquire() in apm_callback() for pre-probe RX. */
++	smp_store_release(&dev->driver_data, apm);
++	ret = q6apm_get_apm_state(apm);
++	if (ret)
++		dev_warn(dev, "SPF readiness check failed: %d\n", ret);
+ 
+ 	ret = snd_soc_register_component(dev, &q6apm_audio_component, NULL, 0);
+ 	if (ret < 0) {
+@@ -951,15 +1067,22 @@ static int apm_probe(gpr_device_t *gdev)
+ 	}
+ 
+ 	ret = of_platform_populate(dev->of_node, NULL, NULL, dev);
+-	if (ret)
++	if (ret) {
+ 		snd_soc_unregister_component(dev);
++		return ret;
++	}
+ 
+-	return ret;
++	guard(mutex)(&g_apm_lock);
++	g_apm = apm;
++	return 0;
+ }
+ 
+ static void apm_remove(gpr_device_t *gdev)
+ {
+-	g_apm = NULL;
++	scoped_guard(mutex, &g_apm_lock) {
++		if (g_apm == dev_get_drvdata(&gdev->dev))
++			g_apm = NULL;
++	}
+ 	of_platform_depopulate(&gdev->dev);
+ 	snd_soc_unregister_component(&gdev->dev);
+ }
+@@ -977,28 +1100,31 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+ {
+ 	gpr_device_t *gdev = priv;
+ 	struct audioreach_graph_info *info;
+-	struct q6apm *apm = dev_get_drvdata(&gdev->dev);
++	struct q6apm *apm = smp_load_acquire(&gdev->dev.driver_data);
+ 	struct apm_cmd_rsp_shared_mem_map_regions *rsp;
+ 	struct device *dev = &gdev->dev;
+ 	struct gpr_ibasic_rsp_result_t *result;
+ 	const struct gpr_hdr *hdr = &data->hdr;
+ 	int graph_id, is_pos_buf;
+ 
+-	if (!apm)
++	if (!apm || data->payload_size <= 0)
+ 		return 0;
+ 
+ 	result = data->payload;
+ 
+ 	switch (hdr->opcode) {
+ 	case APM_CMD_RSP_GET_SPF_STATE:
+-		apm->result.opcode = hdr->opcode;
+-		apm->result.status = 0;
+-		/* First word of result it state */
+-		apm->state = result->opcode;
+-		wake_up(&apm->wait);
++		if (data->payload_size >= sizeof(u32))
++			q6apm_spf_reply(apm, hdr->token, result->opcode ? 0 : -EAGAIN);
+ 		break;
+ 	case GPR_BASIC_RSP_RESULT:
++		if (data->payload_size < sizeof(*result))
++			break;
+ 		switch (result->opcode) {
++		case APM_CMD_GET_SPF_STATE:
++			if (result->status)
++				q6apm_spf_reply(apm, hdr->token, -EREMOTEIO);
++			break;
+ 		case APM_CMD_SHARED_MEM_MAP_REGIONS:
+ 		case APM_CMD_GRAPH_START:
+ 		case APM_CMD_GRAPH_OPEN:
+@@ -1079,6 +1205,7 @@ static gpr_driver_t apm_driver = {
+ 	.gpr_callback = apm_callback,
+ 	.driver = {
+ 		.name = "qcom-apm",
++		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+ 		.of_match_table = of_match_ptr(apm_device_id),
+ 	},
+ };
+diff --git a/sound/soc/qcom/qdsp6/q6apm.h b/sound/soc/qcom/qdsp6/q6apm.h
+index f706377..44a3feb 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.h
++++ b/sound/soc/qcom/qdsp6/q6apm.h
+@@ -60,7 +60,6 @@ struct q6apm {
+ 
+ 	struct mutex cmd_lock;
+ 	struct mutex lock;
+-	uint32_t state;
+ 
+ 	struct list_head widget_list;
+ 	struct idr graph_idr;
+@@ -68,6 +67,13 @@ struct q6apm {
+ 	struct idr sub_graphs_idr;
+ 	struct idr containers_idr;
+ 	struct idr modules_idr;
++
++	/* Protect spf_active, spf_first_token, spf_last_token, and spf_result. */
++	spinlock_t spf_lock;
++	bool spf_active;
++	u32 spf_first_token;
++	u32 spf_last_token;
++	int spf_result;
+ };
+ 
+ struct audio_buffer {
+@@ -154,7 +160,7 @@ int q6apm_send_cmd_sync(struct q6apm *apm, const struct gpr_pkt *pkt,
+ /* Callback for graph specific */
+ struct audioreach_module *q6apm_find_module_by_mid(struct q6apm_graph *graph,
+ 						    uint32_t mid);
+-bool q6apm_is_adsp_ready(void);
++int q6apm_wait_for_adsp(void);
+ 
+ int q6apm_enable_compress_module(struct device *dev, struct q6apm_graph *graph, bool en);
+ int q6apm_remove_initial_silence(struct device *dev, struct q6apm_graph *graph, uint32_t samples);
+diff --git a/sound/soc/qcom/qdsp6/q6prm.c b/sound/soc/qcom/qdsp6/q6prm.c
+index bcc7312..d6a2447 100644
+--- a/sound/soc/qcom/qdsp6/q6prm.c
++++ b/sound/soc/qcom/qdsp6/q6prm.c
+@@ -188,7 +188,7 @@ EXPORT_SYMBOL_GPL(q6prm_set_lpass_clock);
+ static int prm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+ {
+ 	gpr_device_t *gdev = priv;
+-	struct q6prm *prm = dev_get_drvdata(&gdev->dev);
++	struct q6prm *prm = smp_load_acquire(&gdev->dev.driver_data);
+ 	const struct gpr_ibasic_rsp_result_t *result;
+ 	const struct gpr_hdr *hdr = &data->hdr;
+ 
+@@ -214,6 +214,7 @@ static int prm_probe(gpr_device_t *gdev)
+ {
+ 	struct device *dev = &gdev->dev;
+ 	struct q6prm *cc;
++	int ret;
+ 
+ 	cc = devm_kzalloc(dev, sizeof(*cc), GFP_KERNEL);
+ 	if (!cc)
+@@ -223,10 +224,16 @@ static int prm_probe(gpr_device_t *gdev)
+ 	cc->gdev = gdev;
+ 	mutex_init(&cc->lock);
+ 	init_waitqueue_head(&cc->wait);
+-	dev_set_drvdata(dev, cc);
++	/* Pair with smp_load_acquire() in prm_callback() for pre-probe RX. */
++	smp_store_release(&dev->driver_data, cc);
+ 
+-	if (!q6apm_is_adsp_ready())
++	ret = q6apm_wait_for_adsp();
++	if (ret == -ETIMEDOUT || ret == -EREMOTEIO) {
++		dev_warn(dev, "ADSP not ready (%d), deferring probe\n", ret);
+ 		return -EPROBE_DEFER;
++	}
++	if (ret)
++		return dev_err_probe(dev, ret, "ADSP not ready\n");
+ 
+ 	return devm_of_platform_populate(dev);
+ }
+@@ -244,6 +251,7 @@ static gpr_driver_t prm_driver = {
+ 	.gpr_callback = prm_callback,
+ 	.driver = {
+ 		.name = "qcom-prm",
++		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+ 		.of_match_table = of_match_ptr(prm_device_id),
+ 	},
+ };

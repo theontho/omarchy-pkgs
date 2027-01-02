@@ -1,0 +1,234 @@
+From: Mac <22130+theontho@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 00:16:43 -0800
+Subject: [PATCH 1/2] soc: qcom: apr: release static service IDs at unregister
+
+apr_add_device() reserves a service ID before adding a device, but
+apr_device_remove() only runs if a driver bound. A deferred or never
+probed device can therefore leave a stale pointer after PD down. A
+normal unbind drops the ID too early for a subsequent rebind.
+
+This matters when AudioReach services probe asynchronously: PRM can
+probe before APM and defer. On the Zenbook A14, APM can spend five
+seconds waiting for an unanswered query sent at audio PD up. GPR
+clients must receive replies during probe, not just after binding.
+
+Reserve the ID with NULL and add an idempotent apr_publish_service()
+helper. For PR_TYPE_GPR, install the callback and publish the route
+before client probe so probe-time queries (such as q6apm SPF readiness
+checks) receive replies. For PR_TYPE_APR, keep the route hidden until
+the client publishes it via apr_publish_service() (called after state
+and drvdata initialization and before devm_of_platform_populate() in
+q6afe, q6adm, and q6asm so child devices such as q6afe-clocks can
+receive APR replies during probe) or idempotently when apr_device_probe()
+completes, so late replies during a live rebind cannot invoke APR
+callbacks before driver state is initialized. On any probe failure after
+publication or on client remove, hide the route and drain RX work before
+devm frees driver data. Free the ID between calling device_del() and
+dropping the device reference, even if no driver bound. Leave dynamic
+GPR ports alone.
+---
+diff --git a/drivers/soc/qcom/apr.c b/drivers/soc/qcom/apr.c
+index 3897853..484b560 100644
+--- a/drivers/soc/qcom/apr.c
++++ b/drivers/soc/qcom/apr.c
+@@ -361,26 +361,66 @@ static int apr_device_match(struct device *dev, const struct device_driver *drv)
+ 	return 0;
+ }
+ 
++int apr_publish_service(struct apr_device *adev)
++{
++	struct packet_router *apr = adev->svc.pr;
++	void *old;
++
++	spin_lock(&apr->svcs_lock);
++	old = idr_replace(&apr->svcs_idr, &adev->svc, adev->svc.id);
++	spin_unlock(&apr->svcs_lock);
++
++	return IS_ERR(old) ? PTR_ERR(old) : 0;
++}
++EXPORT_SYMBOL_GPL(apr_publish_service);
++
++static void apr_hide_service(struct apr_device *adev)
++{
++	struct packet_router *apr = adev->svc.pr;
++	void *old;
++
++	spin_lock(&apr->svcs_lock);
++	old = idr_replace(&apr->svcs_idr, NULL, adev->svc.id);
++	spin_unlock(&apr->svcs_lock);
++
++	/* RX drops svcs_lock before calling into the driver. */
++	if (!IS_ERR_OR_NULL(old))
++		flush_workqueue(apr->rxwq);
++	adev->svc.callback = NULL;
++}
++
+ static int apr_device_probe(struct device *dev)
+ {
+ 	struct apr_device *adev = to_apr_device(dev);
+ 	struct apr_driver *adrv = to_apr_driver(dev->driver);
+-	struct packet_router *apr = dev_get_drvdata(dev->parent);
++	struct packet_router *apr = adev->svc.pr;
+ 	int ret;
+ 
+-	if (apr->type == PR_TYPE_GPR)
++	if (apr->type == PR_TYPE_GPR) {
+ 		adev->svc.callback = adrv->gpr_callback;
++		ret = apr_publish_service(adev);
++		if (ret) {
++			adev->svc.callback = NULL;
++			return ret;
++		}
++	}
+ 
+ 	ret = adrv->probe(adev);
+ 	if (ret) {
+-		if (apr->type == PR_TYPE_GPR)
+-			adev->svc.callback = NULL;
+-
++		apr_hide_service(adev);
+ 		return ret;
+ 	}
+ 
+-	if (apr->type != PR_TYPE_GPR)
++	if (apr->type != PR_TYPE_GPR) {
+ 		adev->svc.callback = adrv->gpr_callback;
++		ret = apr_publish_service(adev);
++		if (ret) {
++			apr_hide_service(adev);
++			if (adrv->remove)
++				adrv->remove(adev);
++			return ret;
++		}
++	}
+ 
+ 	return 0;
+ }
+@@ -389,13 +429,10 @@ static void apr_device_remove(struct device *dev)
+ {
+ 	struct apr_device *adev = to_apr_device(dev);
+ 	struct apr_driver *adrv = to_apr_driver(dev->driver);
+-	struct packet_router *apr = dev_get_drvdata(adev->dev.parent);
+ 
+ 	if (adrv->remove)
+ 		adrv->remove(adev);
+-	spin_lock(&apr->svcs_lock);
+-	idr_remove(&apr->svcs_idr, adev->svc.id);
+-	spin_unlock(&apr->svcs_lock);
++	apr_hide_service(adev);
+ }
+ 
+ static int apr_uevent(const struct device *dev, struct kobj_uevent_env *env)
+@@ -469,7 +506,7 @@ static int apr_add_device(struct device *dev, struct device_node *np,
+ 		goto out_put_device;
+ 
+ 	spin_lock(&apr->svcs_lock);
+-	ret = idr_alloc(&apr->svcs_idr, svc, svc_id, svc_id + 1, GFP_ATOMIC);
++	ret = idr_alloc(&apr->svcs_idr, NULL, svc_id, svc_id + 1, GFP_ATOMIC);
+ 	spin_unlock(&apr->svcs_lock);
+ 	if (ret < 0) {
+ 		dev_err(dev, "idr_alloc failed: %d\n", ret);
+@@ -586,13 +623,16 @@ static void of_register_apr_devices(struct device *dev, const char *svc_path)
+ static int apr_remove_device(struct device *dev, void *svc_path)
+ {
+ 	struct apr_device *adev = to_apr_device(dev);
++	struct packet_router *apr = adev->svc.pr;
+ 
+-	if (svc_path && adev->service_path) {
+-		if (!strcmp(adev->service_path, (char *)svc_path))
+-			device_unregister(&adev->dev);
+-	} else {
+-		device_unregister(&adev->dev);
+-	}
++	if (svc_path && adev->service_path && strcmp(adev->service_path, svc_path))
++		return 0;
++
++	device_del(dev);
++	spin_lock(&apr->svcs_lock);
++	idr_remove(&apr->svcs_idr, adev->svc.id);
++	spin_unlock(&apr->svcs_lock);
++	put_device(dev);
+ 
+ 	return 0;
+ }
+diff --git a/include/linux/soc/qcom/apr.h b/include/linux/soc/qcom/apr.h
+index 909e84f..64bc6be 100644
+--- a/include/linux/soc/qcom/apr.h
++++ b/include/linux/soc/qcom/apr.h
+@@ -186,6 +186,7 @@ void apr_driver_unregister(struct apr_driver *drv);
+ 			apr_driver_unregister)
+ #define module_gpr_driver(__gpr_driver) module_apr_driver(__gpr_driver)
+ 
++int apr_publish_service(struct apr_device *adev);
+ int apr_send_pkt(struct apr_device *adev, struct apr_pkt *pkt);
+ 
+ gpr_port_t *gpr_alloc_port(gpr_device_t *gdev, struct device *dev,
+diff --git a/sound/soc/qcom/qdsp6/q6adm.c b/sound/soc/qcom/qdsp6/q6adm.c
+index db0ae71..ccf9d80 100644
+--- a/sound/soc/qcom/qdsp6/q6adm.c
++++ b/sound/soc/qcom/qdsp6/q6adm.c
+@@ -569,6 +569,7 @@ static int q6adm_probe(struct apr_device *adev)
+ {
+ 	struct device *dev = &adev->dev;
+ 	struct q6adm *adm;
++	int ret;
+ 
+ 	adm = devm_kzalloc(dev, sizeof(*adm), GFP_KERNEL);
+ 	if (!adm)
+@@ -584,6 +585,10 @@ static int q6adm_probe(struct apr_device *adev)
+ 	INIT_LIST_HEAD(&adm->copps_list);
+ 	spin_lock_init(&adm->copps_list_lock);
+ 
++	ret = apr_publish_service(adev);
++	if (ret)
++		return ret;
++
+ 	return devm_of_platform_populate(dev);
+ }
+ 
+diff --git a/sound/soc/qcom/qdsp6/q6afe.c b/sound/soc/qcom/qdsp6/q6afe.c
+index 9ac51c3..6d10444 100644
+--- a/sound/soc/qcom/qdsp6/q6afe.c
++++ b/sound/soc/qcom/qdsp6/q6afe.c
+@@ -1970,6 +1970,7 @@ static int q6afe_probe(struct apr_device *adev)
+ {
+ 	struct q6afe *afe;
+ 	struct device *dev = &adev->dev;
++	int ret;
+ 
+ 	afe = devm_kzalloc(dev, sizeof(*afe), GFP_KERNEL);
+ 	if (!afe)
+@@ -1985,6 +1986,10 @@ static int q6afe_probe(struct apr_device *adev)
+ 
+ 	dev_set_drvdata(dev, afe);
+ 
++	ret = apr_publish_service(adev);
++	if (ret)
++		return ret;
++
+ 	return devm_of_platform_populate(dev);
+ }
+ 
+diff --git a/sound/soc/qcom/qdsp6/q6asm.c b/sound/soc/qcom/qdsp6/q6asm.c
+index 8dde9a3..11eaa8b 100644
+--- a/sound/soc/qcom/qdsp6/q6asm.c
++++ b/sound/soc/qcom/qdsp6/q6asm.c
+@@ -1651,6 +1651,7 @@ static int q6asm_probe(struct apr_device *adev)
+ {
+ 	struct device *dev = &adev->dev;
+ 	struct q6asm *q6asm;
++	int ret;
+ 
+ 	q6asm = devm_kzalloc(dev, sizeof(*q6asm), GFP_KERNEL);
+ 	if (!q6asm)
+@@ -1664,6 +1665,10 @@ static int q6asm_probe(struct apr_device *adev)
+ 	spin_lock_init(&q6asm->slock);
+ 	dev_set_drvdata(dev, q6asm);
+ 
++	ret = apr_publish_service(adev);
++	if (ret)
++		return ret;
++
+ 	return devm_of_platform_populate(dev);
+ }
+ 
