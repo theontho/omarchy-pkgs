@@ -9,7 +9,7 @@
 pkgbase=linux-omarchy-aarch64
 _kernel=linux-omarchy
 pkgver=7.3.8
-pkgrel=49
+pkgrel=50
 pkgdesc='Omarchy Linux for aarch64 (BORE CPU scheduler, ADIOS I/O scheduler)'
 url='https://omarchy.org'
 arch=(
@@ -862,6 +862,7 @@ source=(
   3157-cpuidle-Add-support-for-system-suspend-only-states.patch
   3158-HID-asus-map-Consumer-play-pause-and-calculator-on-I2C-keyboards.patch
   3159-drm-msm-dp-balance-repeated-sink-detection.patch
+  3167-usb-typec-ucsi-recover-stalled-Zenbook-A14-boot-DP.patch
   3169-drm-msm-dpu-do-not-arm-watchdog-for-completed-frames.patch
 )
 source_aarch64=(config.aarch64 omarchy-modules.pem)
@@ -1735,6 +1736,7 @@ sha256sums=('92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec'
             'eb8ff38c4ecddc88d4a4da7484cf73b5c627528b6afece15497b049332383eed'
   'abb6f002763b2e274280968c418fc9321f6d8902ee6bae8a0d33a5267dea829a'
   'df4f959d0187e410f54da0a11bdb76848b48bfc136d9548890678e0c6a3cbc61'
+  'b1dbf21a52ad29bc2ef6a5595198b9b5abad28611a70349dfcd419335b1b74bb'
             '67c5dea8223a1b2922b553cf391401d129c703320a5dbadd0ad2e26716ff9f4c')
 sha256sums_aarch64=(
   '822fe9302f3bee6b49fbe9ce24ef87ae548e7628caab8741ef4558ee2cd19f7d'
@@ -2605,6 +2607,7 @@ b2sums=('5873e9fbacb6f5e5e8fbea280bd0372bc3b4dfd532716ec64910fda23191e7890e9b63e
         '3632035fbc10468a6d77962cbbe503e903b28df73c0fdcfbb240a533dce38046f87a8f949a573b3c27f9cc9eb68c0f61e19ce4fe9c7e32fde84db0b69d0fc38a'
   '91aa17310280ab0eb2e7c5001feb502edd04208b30a0f765ab33b0d9c3832f994488cd7817cd685614fc99bec064d1744076dd0fe175a66b47c85df1a9ea9b60'
   '491af62b46890d6751c67716f0712b66a065094a46252514231ce0898177ecab78e6b19c394a7c32edb454be71fc7b0c3abb08f89fd3bce4faeb58fd0c97a10a'
+  'fdbe208676c985a9095642591d922312e6f3a82d714f9381bb5a8d925e2027cf548589d14f08e3ae9cbf22dd76587d51d330a0242ae71769e7887d613022e771'
         '5d3136d2fda1a6869a878f77b2e6389676afc77bd49e54e3e0f9d212220548ecf187975212c64667aedba545b8d1edd555ccc948b5e3938a560e007724262b2d')
 b2sums_aarch64=(
   '053fc88e19685098d1d3194e6358b1f4f5df720b4eeab35d174485d6d7bf0dee462770ed32a6e9b74c1d16e46308484faf824d37abaf7e9a1744c10dcfa61396'
