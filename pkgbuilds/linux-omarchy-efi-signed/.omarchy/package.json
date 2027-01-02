@@ -9,7 +9,7 @@
   "rebuilt_against": {
     "aarch64": {
       "linux-omarchy-aarch64": "7.3.8-52",
-      "linux-omarchy-dtbs": "7.3-239",
+      "linux-omarchy-dtbs": "7.3-240",
       "systemd-stub-omarchy": "262.2-2"
     }
   }
